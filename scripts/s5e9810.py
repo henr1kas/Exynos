@@ -24,5 +24,11 @@ def soc_data():
                 Image("ssp.img"),
                 Image("tail.bin", stage=None),
             )),
+            Image("modem.bin", split=(
+                Image("TOC.bin", stage=None),
+                Image("BOOT.bin"),
+                Image("MAIN.bin"),
+                Image("VSS_and_tail.bin", stage=None),
+            )),
         )
     )
