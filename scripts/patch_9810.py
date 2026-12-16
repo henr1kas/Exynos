@@ -2,6 +2,8 @@
 
 import struct
 import sys
+import os
+import keystorage
 
 RETURN_ZERO = bytes.fromhex("00 00 80 D2 C0 03 5F D6")
 RETURN_ONE = bytes.fromhex("20 00 80 D2 C0 03 5F D6")
@@ -191,10 +193,24 @@ def patch_fuse_boot_key(data):
     payload.extend(struct.unpack("<8I", get_efuse_data()))
     write_words(data, check_signature, payload)
 
+def patch_keystorage_cp_key(data, keys_dir):
+    from sign import load_private_key, pubkey_blob
+    st2_key = os.path.join(os.path.join(keys_dir, "0"), "st2.pem")
+    key = load_private_key(st2_key)
+    public_blob = pubkey_blob(key.public_key(), 0)
+    for slot, meta in enumerate(data.header.key_meta[:data.header.key_count]):
+        if meta.key_name == "cp_key":
+            data.set_pubkey(slot, public_blob)
+
 should_fuse_key = False # Burns BOOT_KEY once after UFS boot into ODIN MODE.
 
 if __name__ == "__main__":
-    with open(sys.argv[1], "rb") as f:
+    keys_dir = sys.argv[1]
+    output_dir = sys.argv[2]
+    sboot_dir = os.path.join(output_dir, "sboot")
+    uboot_dir = os.path.join(sboot_dir, "u-boot.bin")
+    output_keystorage = os.path.join(output_dir, "keystorage.bin")
+    with open(uboot_dir, "rb") as f:
         data = bytearray(f.read())
 
     patch_check_signature(data)
@@ -211,5 +227,9 @@ if __name__ == "__main__":
     if should_fuse_key:
         patch_fuse_boot_key(data)
 
-    with open(sys.argv[1], "wb") as f:
+    with open(uboot_dir, "wb") as f:
         f.write(data)
+
+    image = keystorage.load(output_keystorage)
+    patch_keystorage_cp_key(image, keys_dir)
+    image.save(output_keystorage)
