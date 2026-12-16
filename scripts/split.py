@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import (
 from cryptography.hazmat.primitives import hashes
 
 from sbl1 import SBL1RSA, SBL1ECDSA
+from keystorage import load as load_keystorage
 
 def print_struct(obj):
     for field_name, field_type in obj._fields_:
@@ -186,7 +187,7 @@ def find_blocks_by_sigs(data, sigs, pub_keys, is_v5, step_size, start_hints=None
     failed = []
     for offset, var in sigs:
         end = offset + sig_size
-        target_key = pub_keys[var]
+        target_keys = [pub_keys[var]] + pub_keys[2:]
         verified_start = None
         digest_cleared = False
 
@@ -194,10 +195,10 @@ def find_blocks_by_sigs(data, sigs, pub_keys, is_v5, step_size, start_hints=None
             if hinted_start < last_end or hinted_start > offset:
                 continue
             data_slice = data[hinted_start:end]
-            if is_good_sig(data_slice, target_key, is_v5, False):
+            if any(is_good_sig(data_slice, key, is_v5, False) for key in target_keys):
                 verified_start = hinted_start
                 break
-            if is_good_sig(data_slice, target_key, is_v5, True):
+            if any(is_good_sig(data_slice, key, is_v5, True) for key in target_keys):
                 verified_start = hinted_start
                 digest_cleared = True
                 break
@@ -206,10 +207,10 @@ def find_blocks_by_sigs(data, sigs, pub_keys, is_v5, step_size, start_hints=None
             c = offset & ~(step_size - 1)
             while c >= last_end:
                 data_slice = data[c:end]
-                if is_good_sig(data_slice, target_key, is_v5, False):
+                if any(is_good_sig(data_slice, key, is_v5, False) for key in target_keys):
                     verified_start = c
                     break
-                if is_good_sig(data_slice, target_key, is_v5, True):
+                if any(is_good_sig(data_slice, key, is_v5, True) for key in target_keys):
                     verified_start = c
                     digest_cleared = True
                     break
@@ -290,23 +291,43 @@ def looks_like_pss(signature, modulus, exponent):
     delimiter = len(db) - 32 - 1
     return not any(db[:delimiter]) and db[delimiter] == 1
 
-def filter_v4_pss_candidates(data, sigs, public_key):
-    numbers = public_key.public_numbers()
+def filter_v4_pss_candidates(data, sigs, public_keys):
+    key_numbers = [key.public_numbers() for key in public_keys]
     valid = []
     for footer_offset, key_type in sigs:
         signature_offset = footer_offset + 0x10
         signature = bytes(data[
             signature_offset:signature_offset + 0x100
         ])
-        if looks_like_pss(signature, numbers.n, numbers.e):
+        if any(looks_like_pss(signature, n.n, n.e) for n in key_numbers):
             valid.append((footer_offset, key_type))
     return valid
 
-def split_file_wrapper(data, sboot_split_names, output_dir, footer):
+def load_keystorage_keys(path, is_v5):
+    if not os.path.isfile(path):
+        return []
+    store = load_keystorage(path)
+    keys = []
+    for slot in range(store.header.key_count):
+        if store.header.key_meta[slot].sign_type != (4 if is_v5 else 0):
+            continue
+        try:
+            keys.append(load_public_key(store.pubkey[slot].pubkey, is_v5))
+        except ValueError:
+            pass  # This slot is not a key of the expected type.
+    print(f"Loaded {len(keys)} extra public keys from {path}")
+    return keys
+
+def split_file_wrapper(data, sboot_split_names, output_dir, footer, is_modem=False):
     if footer.codesigner_version == 5:
         pub_keys = [load_public_key(footer.st2_key_tee, footer.codesigner_version == 5), load_public_key(footer.st2_key_ree, footer.codesigner_version == 5)]
     else:
         pub_keys = [load_public_key(footer.st2_publickey, footer.codesigner_version == 5), None]
+
+    if is_modem:
+        extra_pub_keys = load_keystorage_keys(os.path.join(indir, "keystorage.bin"), footer.codesigner_version == 5)
+        pub_keys.extend(extra_pub_keys)
+
     sboot = memoryview(data)
 
     size_no_avb = get_target_boundary(sboot)
@@ -317,9 +338,27 @@ def split_file_wrapper(data, sboot_split_names, output_dir, footer):
         offset_sig_meme = size_no_avb - 0x110
         sig_meme = sboot[offset_sig_meme : offset_sig_meme + 12].tobytes()
     
+    if is_modem and footer.codesigner_version in (3, 4):
+        # The modem tail has a different marker from the signed TOC sections.
+        for end, starts in sorted(get_toc_start_hints(sboot).items()):
+            if not any(start > 0 for start in starts) or end > size_no_avb:
+                continue
+            sig = bytes(sboot[end - 0x100:end])
+            keys = [pub_keys[0]] + pub_keys[2:]
+            if any(looks_like_pss(sig, k.public_numbers().n, k.public_numbers().e) for k in keys):
+                sig_meme = sboot[end - 0x110:end - 0x110 + 12].tobytes()
+                break
+
     sigs = find_st2(sboot, offset_sig_meme, sig_meme, footer.codesigner_version == 5)
-    if footer.codesigner_version == 4:
-        sigs = filter_v4_pss_candidates(sboot, sigs, pub_keys[0])
+    if footer.codesigner_version in (3, 4):
+        sigs = filter_v4_pss_candidates(sboot, sigs, [pub_keys[0]] + pub_keys[2:])
+
+    if footer.codesigner_version == 3 and sboot[:ctypes.sizeof(footer)] == bytes(footer):
+        for off, _ in sigs + [(offset_sig_meme, 0)]:
+            end = off + 0x110
+            if is_good_sig_rsa(sboot[:end], pub_keys[0], False):
+                print(f"Verified RSA [0, {end:#x})")
+                sigs = [s for s in sigs if s[0] != off]
 
     start_hints = get_toc_start_hints(sboot) if footer.codesigner_version == 4 else None
 
@@ -329,7 +368,7 @@ def split_file_wrapper(data, sboot_split_names, output_dir, footer):
         sigs,
         pub_keys,
         footer.codesigner_version == 5,
-        0x1000,
+        0x800 if footer.codesigner_version == 3 else 0x1000,
         sboot_split_names,
         start_hints,
     )
@@ -348,7 +387,7 @@ def process_image(img, indir, outdir, footer):
 
     out_dir = os.path.join(outdir, os.path.splitext(img.name)[0])
     os.makedirs(out_dir, exist_ok=True)
-    split_file_wrapper(data, [i.name for i in img.split], out_dir, footer)
+    split_file_wrapper(data, [i.name for i in img.split], out_dir, footer, img.name == "modem.bin")
 
     for child in img.split:
         if getattr(child, "split", None):
