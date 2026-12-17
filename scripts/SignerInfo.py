@@ -14,7 +14,7 @@ class SignerInfo(ctypes.LittleEndianStructure):
         ("KillSwitchMagic",    ctypes.c_char * 4),  # frp, ral or NONE
         ("FactoryBuild",       ctypes.c_char * 4),  # fac or mrk
         ("BinaryName",         ctypes.c_char * 16),
-        ("CSCQuickBuildId",    ctypes.c_char * 16), # idk1
-        ("BLQuickBuildId",     ctypes.c_char * 16), # idk2
+        ("SystemQuickBuildId", ctypes.c_char * 16),
+        ("VendorQuickBuildId", ctypes.c_char * 16),
         ("Reserve",            ctypes.c_char * 52),
     ]
