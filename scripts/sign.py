@@ -5,37 +5,22 @@ import binascii
 from contextlib import contextmanager
 import ctypes
 import hashlib
-import hmac
 import mmap
 from pathlib import Path
 import struct
 import time
 
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, utils
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from SignerInfo import SignerInfo
-from sbl1 import SBL1RSA, SBL1ECDSA
-from st2 import ST2RSA, ST2ECDSA, get_target_boundary
+from helpers import (
+    SBL1ECDSA, SBL1RSA, ST2ECDSA, ST2RSA, SignerInfo,
+    get_target_boundary, load_private_key, pubkey_blob, st1_hmac,
+)
 
-RSA_MOD_SIZE = 0x100
-RSA_EXP_SIZE = 0x4
 SPARSE_MAGIC = 0xED26FF3A
 EROFS_MAGIC = 0xE0F5E1E2
-
-def load_private_key(path):
-    return serialization.load_pem_private_key(Path(path).read_bytes(), password=None)
-
-def pubkey_blob(pub, sign_type):
-    n = pub.public_numbers()
-    if sign_type == 0:
-        return struct.pack(
-            f"<I{RSA_MOD_SIZE}sI{RSA_EXP_SIZE}s",
-            RSA_MOD_SIZE, n.n.to_bytes(RSA_MOD_SIZE, "little"),
-            RSA_EXP_SIZE, n.e.to_bytes(RSA_EXP_SIZE, "little"),
-        )
-    return b"\x00" * 20 + n.x.to_bytes(48, byteorder="big") + b"\x00" * 20 + n.y.to_bytes(48, byteorder="big") + (b"\x00" * 388)
 
 def sign_pss(key, data):
     return key.sign(data, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=0x20), hashes.SHA256())[::-1]
@@ -71,17 +56,16 @@ def sign_st1(data, sign_type, st1_privatekey, st2_privatekeys, hmac_key, rb_coun
         sbl1.st2_key_tee[:] = pubkey_blob(st2_privatekeys[0].public_key(), sign_type)
         sbl1.st2_key_ree[:] = pubkey_blob(st2_privatekeys[1].public_key(), sign_type)
     sbl1.st1_publickey[:] = st1_publickey
+    sbl1.hmac[:] = st1_hmac(hmac_key, st1_publickey, sign_type)
     if sign_type == 0:
-        sbl1.hmac[:] = hmac.digest(hmac_key, st1_publickey, hashlib.sha256)
         sbl1.signature[:] = sign_pss(st1_privatekey, memoryview(data)[:type(sbl1).st1_publickey.offset])
     else:
-        sbl1.hmac[:] = hmac.digest(hmac_key, st1_publickey[:136], hashlib.sha512)[:32]
         digest = hashlib.sha512(memoryview(data)[:type(sbl1).signature.offset]).digest()
         sbl1.signature[:] = sign_ecdsa_p384(st1_privatekey, digest)
     sbl1.checksum = int.from_bytes(header_digest(data, sign_type), "little")
     return data
 
-def sign_st2(data, sign_type, st2_privatekey, rb_count, key_type, no_crc, update_header, has_signer, signerinfo_values, append_st2):
+def sign_st2(data, sign_type, st2_privatekey, rb_count, key_type, no_crc, update_header, has_signer, signerinfo_values, append_st2, signerver_only):
     footer_type = ST2RSA if sign_type == 0 else ST2ECDSA
     footer_size = ctypes.sizeof(footer_type)
     signerinfo_size = ctypes.sizeof(SignerInfo)
@@ -114,7 +98,7 @@ def sign_st2(data, sign_type, st2_privatekey, rb_count, key_type, no_crc, update
             start = signerinfo_offset + member.offset
             data[start:start + member.size] = value.ljust(member.size, b"\x00")
 
-    if is_erofs:
+    if signerver_only:
         return data
 
     sparse_rsa = is_sparse and sign_type == 0
@@ -179,22 +163,21 @@ class Signer:
         self.st2 = [load_private_key(directory / name) for name in names]
         self.hmac_key = (Path(keys_dir) / "hmac.bin").read_bytes()
 
-    def sign_file(self, path, stage, *, update_header=False, no_crc=False, key_type=0,
-                  signerinfo=None, append_st2=False):
+    def sign_file(self, path, is_stage1=False, *, update_header=False, no_crc=False, key_type=0,
+                  signerinfo=None, append_st2=False, signerver_only):
         with image_buffer(path) as data:
-            if stage == "st1":
+            if is_stage1:
                 sign_st1(data, self.signing_type, self.st1, self.st2, self.hmac_key, self.rb_count)
-            elif stage == "st2":
-                sign_st2(data, self.signing_type, self.st2[key_type], self.rb_count, key_type,
-                         no_crc, update_header, signerinfo is not None, signerinfo, append_st2)
             else:
-                raise ValueError(f"Unknown signing stage: {stage}")
+                sign_st2(data, self.signing_type, self.st2[key_type], self.rb_count, key_type,
+                         no_crc, update_header, signerinfo is not None, signerinfo, append_st2,
+                         signerver_only)
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Exynos CodeSigner")
     ap.add_argument("input_file", help="Path to the image to sign")
     ap.add_argument("keys_dir",  help="Directory containing the signing keys (hmac.bin, st1.pem, st2.pem)")
-    ap.add_argument("stage", choices=["st1", "st2"], help="Signing stage")
+    ap.add_argument("--is-stage1", action="store_true", help="Sign as ST1 (BL1) instead of ST2")
     ap.add_argument("--update-header", action="store_true", help="Image requires updated header checksum (ST2 only)")
     ap.add_argument("--rb-count", type=int, default=None, help="Override rb_count of image")
     ap.add_argument("--signing-type", type=int, choices=[0, 4], default=4, help="Type of signature to use")
@@ -202,11 +185,13 @@ if __name__ == "__main__":
     ap.add_argument("--no-crc", action="store_true", help="Set the ST2 public-key CRC to zero instead of calculating it")
     ap.add_argument("--append_st2", action="store_true", help="Append a new ST2 footer instead of resigning one")
     ap.add_argument("--has_signer", action="store_true", help="Ensure a 0x100-byte SignerInfo exists before ST2")
+    ap.add_argument("--signerver_only", action="store_true", help="Only write SignerInfo, leave the ST2 footer and signature untouched")
     for field, _ in SignerInfo._fields_:
         ap.add_argument(f"--{field}", help=f"Set {field} (empty clears it)")
     args = ap.parse_args()
 
     signer = Signer(args.keys_dir, args.signing_type, args.rb_count)
-    signer.sign_file(args.input_file, args.stage, update_header=args.update_header,
+    signer.sign_file(args.input_file, args.is_stage1, update_header=args.update_header,
                      no_crc=args.no_crc, key_type=args.st2_key_type,
-                     signerinfo=vars(args) if args.has_signer else None, append_st2=args.append_st2)
+                     signerinfo=vars(args) if args.has_signer or args.signerver_only else None,
+                     append_st2=args.append_st2, signerver_only=args.signerver_only)

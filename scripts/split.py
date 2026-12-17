@@ -2,7 +2,6 @@
 import argparse
 from binascii import crc32
 import ctypes
-import importlib
 import mmap
 from pathlib import Path
 import re
@@ -10,9 +9,10 @@ import shutil
 import struct
 
 from cryptography.exceptions import InvalidSignature
+
+from helpers import ST2ECDSA, ST2RSA, get_target_boundary, load_sbl1_footer
 from keystorage import load as load_keystorage
-from sbl1 import load_sbl1_footer
-from st2 import ST2ECDSA, ST2RSA, get_target_boundary
+from soc import SOC_NAMES, load_soc
 
 def image_data(path):
     with path.open("rb") as file:
@@ -60,9 +60,9 @@ class Splitter:
         prefix = bytes(data[limit:limit + 8])
         last = 0
         for i, part in enumerate(parts):
-            if part.stage is None:
+            if part.unsigned:
                 continue
-            if part.stage == "st1":
+            if part.is_stage1:
                 start, end = 0, self.bl1_size
             else:
                 index = 0 if part.no_crc else self.indices[part.ree]
@@ -71,7 +71,7 @@ class Splitter:
                         if m.start() + self.size <= limit]
                 if part.split:
                     ends.reverse()
-                gap = i and parts[i - 1].stage is None
+                gap = i and parts[i - 1].unsigned
                 starts = gap_starts(data, last, ends) if gap else (last,)
                 for start, end in ((s, e) for s in starts for e in ends if s + self.size <= e):
                     if self.valid(data[start:end], part.update_header):
@@ -102,13 +102,13 @@ class Splitter:
             if name not in entries:
                 raise ValueError(f"Missing modem TOC entry: {name}")
             start, end = entries[name]
-            if part.stage and not self.valid(data[start:end]):
+            if not part.unsigned and not self.valid(data[start:end]):
                 raise ValueError(f"Invalid modem signature for {name}")
             yield i, start, end
 
     def split(self, image, data, directory, modem=False):
         boundary = get_target_boundary(data)
-        if image.stage and not self.valid(data[:boundary]):
+        if not image.unsigned and not self.valid(data[:boundary]):
             raise ValueError(f"Invalid signature for {image.name}")
         ranges = (self.modem_ranges(data, image.split) if modem
                   else self.boot_ranges(data, image.split, boundary))
@@ -151,11 +151,11 @@ def gap_starts(data, last, ends):
 
 def main():
     parser = argparse.ArgumentParser(description="Samsung Exynos bootloader splitter")
-    parser.add_argument("soc")
+    parser.add_argument("soc", choices=SOC_NAMES)
     parser.add_argument("indir", type=Path)
     parser.add_argument("outdir", type=Path)
     args = parser.parse_args()
-    soc = importlib.import_module(args.soc).soc_data()
+    soc = load_soc(args.soc)
     splitter = Splitter(args.indir)
     args.outdir.mkdir(parents=True, exist_ok=True)
     for image in soc.odin:

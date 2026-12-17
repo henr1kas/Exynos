@@ -1,4 +1,4 @@
 houston-pub
 input
 output
-scripts/__pycache__
+scripts/**/__pycache__/
