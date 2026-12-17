@@ -22,6 +22,18 @@ def soc_data():
                 Image("ldfw.bin"),
                 Image("tail.bin", stage=None), # signerv3+avb
             )),
+            Image("modem.bin", ree=True, split=(
+                Image("TOC.bin"),
+                Image("pad.bin", stage=None),
+                Image("BOOT.bin"),
+                Image("pad2.bin", stage=None),
+                Image("MAIN.bin"),
+                Image("pad3.bin", stage=None),
+                Image("VSS.bin"),
+                Image("pad4.bin", stage=None),
+                Image("INFO.bin"),
+                Image("tail.bin", stage=None),
+            )),
             Image("sboot.bin", ree=True, split=(
                 Image("epbl.bin", update_header=True),
                 Image("bl2.bin", ree=True),
@@ -40,6 +52,6 @@ def soc_data():
             )),
             Image("uh.bin", ree=True),
             Image("up_param.bin", stage=None),
-            Image("B0S_EUR_OPENX.pit", ree=True), # TODO: device specific (take any .pit?)
+            Image("B0S_EUR_OPENX.pit", ree=True),
         )
     )

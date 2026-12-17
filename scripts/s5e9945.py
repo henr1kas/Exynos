@@ -24,6 +24,16 @@ def soc_data():
                 Image("ldfw.bin"),
                 Image("tail.bin", stage=None), # signerv3
             )),
+            Image("modem.bin", ree=True, split=(
+                Image("TOC.bin"),
+                Image("pad.bin", stage=None),
+                Image("BOOT.bin"),
+                Image("pad2.bin", stage=None),
+                Image("MAIN.bin"),
+                Image("pad3.bin", stage=None),
+                Image("VSS.bin"),
+                Image("tail.bin", stage=None),
+            )),
             Image("sboot.bin", ree=True, split=(
                 Image("epbl.bin", update_header=True),
                 Image("icm.bin", stage=None),

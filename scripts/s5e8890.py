@@ -21,6 +21,6 @@ def soc_data():
                 Image("MAIN.bin", no_crc=True),
                 Image("tail.bin", stage=None),
             )),
-            Image("HERO2LTE_EUR_OPEN_HIDDEN45M.pit", no_crc=True)
+            Image("HERO2LTE_EUR_OPEN_HIDDEN45M.pit", no_crc=True),
         )
     )
