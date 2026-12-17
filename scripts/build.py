@@ -1,66 +1,39 @@
 #!/usr/bin/env python3
+import argparse
 import importlib
-import os
-import subprocess
-import sys
+from pathlib import Path
+import shutil
 
-def sign(image_path, stage, update_header, no_crc, ree, signing_type, keys_path, rb_count):
-    cmd = [sys.executable, "scripts/sign.py", image_path, keys_path, stage]
-    if update_header:
-        cmd.append("--update-header")
-    if no_crc:
-        cmd.append("--no-crc")
-    if ree:
-        cmd += ["--st2-key-type", "1"]
-    if rb_count is not None:
-        cmd += ["--rb-count", rb_count]
-    cmd += ["--signing-type", str(signing_type)]
-    subprocess.run(cmd, check=True)
+from sign import Signer
 
-def merge(paths, out_path):
-    with open(out_path, "wb") as f:
-        for path in paths:
-            with open(path, "rb") as part:
-                while chunk := part.read(1024 * 1024):
-                    f.write(chunk)
-
-def build_image(image, parent_dir, keys_path, signing_type, rb_count):
-    image_path = os.path.join(parent_dir, image.name)
-    if getattr(image, "split", None):
-        parts_dir = os.path.join(parent_dir, os.path.splitext(image.name)[0])
-        for child in image.split:
-            build_image(
-                child,
-                parts_dir,
-                keys_path,
-                signing_type,
-                rb_count=rb_count,
-            )
-        merge(
-            [os.path.join(parts_dir, child.name) for child in image.split],
-            image_path,
-        )
-    if image.crypt is not None:
-        image.crypt(image_path, False)
+def build_image(image, directory, signer):
+    path = directory / image.name
+    if image.split:
+        parts_dir = path.with_suffix("")
+        parts = [build_image(part, parts_dir, signer) for part in image.split]
+        with path.open("wb") as target:
+            for part in parts:
+                with part.open("rb") as source:
+                    shutil.copyfileobj(source, target, 1024 * 1024)
+    if image.crypt:
+        image.crypt(path, False)
     if image.stage is not None:
-        sign(image_path, stage=image.stage, update_header=image.update_header, no_crc=image.no_crc, ree=image.ree, signing_type=signing_type, keys_path=keys_path, rb_count=rb_count)
+        signer.sign_file(path, image.stage, update_header=image.update_header,
+                         no_crc=image.no_crc, key_type=int(image.ree))
+    return path
 
 def main(argv=None):
-    if argv is None:
-        argv = sys.argv[1:]
-    if len(argv) not in (3, 4):
-        print(
-            "usage: build.py SOC KEYS_PATH WORK_DIR [RB_COUNT]",
-            file=sys.stderr,
-        )
-        return 2
-    soc_name, keys_path, work_dir = argv[:3]
-    rb_count = argv[3] if len(argv) == 4 else None
-    soc_module = importlib.import_module(soc_name)
-    soc = soc_module.soc_data()
-    os.makedirs(work_dir, exist_ok=True)
+    parser = argparse.ArgumentParser(description="Rebuild Samsung Exynos images")
+    parser.add_argument("soc")
+    parser.add_argument("keys_path", type=Path)
+    parser.add_argument("work_dir", type=Path)
+    parser.add_argument("rb_count", nargs="?", type=int)
+    args = parser.parse_args(argv)
+    soc = importlib.import_module(args.soc).soc_data()
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    signer = Signer(args.keys_path, soc.signing_type, args.rb_count)
     for image in soc.odin:
-        build_image(image, work_dir, keys_path, soc.signing_type, rb_count=rb_count)
+        build_image(image, args.work_dir, signer)
     return 0
 
 if __name__ == "__main__":

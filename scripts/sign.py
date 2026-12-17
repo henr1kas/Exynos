@@ -2,13 +2,14 @@
 
 import argparse
 import binascii
+from contextlib import contextmanager
+import ctypes
 import hashlib
 import hmac
 import mmap
-import os
+from pathlib import Path
 import struct
 import time
-import ctypes
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, utils
@@ -16,14 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from SignerInfo import SignerInfo
 from sbl1 import SBL1RSA, SBL1ECDSA
-from st2 import ST2RSA, ST2ECDSA
-
-def get_target_boundary(data):
-    if len(data) >= 0x40:
-        footer = data[-0x40:]
-        if footer[:4] == b"AVBf":
-            return struct.unpack_from(">Q", footer, 12)[0]
-    return len(data)
+from st2 import ST2RSA, ST2ECDSA, get_target_boundary
 
 RSA_MOD_SIZE = 0x100
 RSA_EXP_SIZE = 0x4
@@ -31,10 +25,7 @@ SPARSE_MAGIC = 0xED26FF3A
 EROFS_MAGIC = 0xE0F5E1E2
 
 def load_private_key(path):
-    with open(path, "rb") as f:
-        pem = f.read()
-    key = serialization.load_pem_private_key(pem, password=None)
-    return key
+    return serialization.load_pem_private_key(Path(path).read_bytes(), password=None)
 
 def pubkey_blob(pub, sign_type):
     n = pub.public_numbers()
@@ -67,11 +58,8 @@ def header_digest(data, sign_type):
     return hashlib.sha512(data[0x10:]).digest()[:4]
 
 def sign_st1(data, sign_type, st1_privatekey, st2_privatekeys, hmac_key, rb_count):
-    if sign_type == 0:
-        sbl1 = SBL1RSA(len(data)).from_buffer(data)
-    else:
-        sbl1 = SBL1ECDSA(len(data)).from_buffer(data)
- 
+    layout = SBL1RSA if sign_type == 0 else SBL1ECDSA
+    sbl1 = layout(len(data)).from_buffer(data)
     st1_publickey = pubkey_blob(st1_privatekey.public_key(), sign_type)
     sbl1.checksum = 0
     sbl1.time = int(time.time())
@@ -85,10 +73,11 @@ def sign_st1(data, sign_type, st1_privatekey, st2_privatekeys, hmac_key, rb_coun
     sbl1.st1_publickey[:] = st1_publickey
     if sign_type == 0:
         sbl1.hmac[:] = hmac.digest(hmac_key, st1_publickey, hashlib.sha256)
-        sbl1.signature[:] = sign_pss(st1_privatekey, memoryview(data)[:SBL1RSA(len(data)).st1_publickey.offset])
+        sbl1.signature[:] = sign_pss(st1_privatekey, memoryview(data)[:type(sbl1).st1_publickey.offset])
     else:
         sbl1.hmac[:] = hmac.digest(hmac_key, st1_publickey[:136], hashlib.sha512)[:32]
-        sbl1.signature[:] = sign_ecdsa_p384(st1_privatekey, hashlib.sha512(memoryview(data)[:SBL1ECDSA(len(data)).signature.offset]).digest())
+        digest = hashlib.sha512(memoryview(data)[:type(sbl1).signature.offset]).digest()
+        sbl1.signature[:] = sign_ecdsa_p384(st1_privatekey, digest)
     sbl1.checksum = int.from_bytes(header_digest(data, sign_type), "little")
     return data
 
@@ -162,6 +151,45 @@ def sign_st2(data, sign_type, st2_privatekey, rb_count, key_type, no_crc, update
         data[4:8] = header_digest(data, sign_type)
     return data
 
+@contextmanager
+def image_buffer(path):
+    with open(path, "r+b") as file:
+        header = file.read(0x404)
+        if header[:4] == struct.pack("<I", SPARSE_MAGIC) or header[0x400:] == struct.pack("<I", EROFS_MAGIC):
+            with mmap.mmap(file.fileno(), 0) as data:
+                yield data
+                data.flush()
+        else:
+            data = bytearray(file.seek(0, 2))
+            file.seek(0)
+            if file.readinto(data) != len(data):
+                raise OSError(f"Short read: {path}")
+            yield data
+            file.seek(0)
+            file.write(data)
+            file.truncate()
+
+class Signer:
+    def __init__(self, keys_dir, signing_type, rb_count=None):
+        self.signing_type = signing_type
+        self.rb_count = rb_count
+        directory = Path(keys_dir) / str(signing_type)
+        self.st1 = load_private_key(directory / "st1.pem")
+        names = ("st2.pem",) if signing_type == 0 else ("st2t.pem", "st2r.pem")
+        self.st2 = [load_private_key(directory / name) for name in names]
+        self.hmac_key = (Path(keys_dir) / "hmac.bin").read_bytes()
+
+    def sign_file(self, path, stage, *, update_header=False, no_crc=False, key_type=0,
+                  signerinfo=None, append_st2=False):
+        with image_buffer(path) as data:
+            if stage == "st1":
+                sign_st1(data, self.signing_type, self.st1, self.st2, self.hmac_key, self.rb_count)
+            elif stage == "st2":
+                sign_st2(data, self.signing_type, self.st2[key_type], self.rb_count, key_type,
+                         no_crc, update_header, signerinfo is not None, signerinfo, append_st2)
+            else:
+                raise ValueError(f"Unknown signing stage: {stage}")
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Exynos CodeSigner")
     ap.add_argument("input_file", help="Path to the image to sign")
@@ -178,44 +206,7 @@ if __name__ == "__main__":
         ap.add_argument(f"--{field}", help=f"Set {field} (empty clears it)")
     args = ap.parse_args()
 
-    signerinfo_values = {field: getattr(args, field) for field, _ in SignerInfo._fields_}
-
-    key_dir = os.path.join(args.keys_dir, str(args.signing_type))
-    st2_privatekeys = []
-    st1_privatekey = load_private_key(os.path.join(key_dir, "st1.pem"))
-    if args.signing_type == 0:
-        st2_privatekeys.append(load_private_key(os.path.join(key_dir, "st2.pem")))
-    else:
-        st2_privatekeys.append(load_private_key(os.path.join(key_dir, "st2t.pem")))
-        st2_privatekeys.append(load_private_key(os.path.join(key_dir, "st2r.pem")))
-    with open(os.path.join(args.keys_dir, "hmac.bin"), "rb") as f:
-        hmac_key = f.read()
-
-    with open(args.input_file, "rb") as f:
-        image_header = f.read(0x404)
-        use_mmap = image_header[:4] == struct.pack("<I", SPARSE_MAGIC) or image_header[0x400:0x404] == struct.pack("<I", EROFS_MAGIC)
-        if not use_mmap:
-            size = os.fstat(f.fileno()).st_size
-            data = bytearray(size)
-            f.seek(0)
-            f.readinto(data)
-
-    if use_mmap:
-        image = open(args.input_file, "r+b")
-        data = mmap.mmap(image.fileno(), 0)
-
-    try:
-        if args.stage == "st1":
-            sign_st1(data, args.signing_type, st1_privatekey, st2_privatekeys, hmac_key, args.rb_count)
-        else:
-            sign_st2(data, args.signing_type, st2_privatekeys[args.st2_key_type], args.rb_count, args.st2_key_type, args.no_crc, args.update_header, args.has_signer, signerinfo_values, args.append_st2)
-
-        if use_mmap:
-            data.flush()
-        else:
-            with open(args.input_file, "wb") as f:
-                f.write(data)
-    finally:
-        if use_mmap:
-            data.close()
-            image.close()
+    signer = Signer(args.keys_dir, args.signing_type, args.rb_count)
+    signer.sign_file(args.input_file, args.stage, update_header=args.update_header,
+                     no_crc=args.no_crc, key_type=args.st2_key_type,
+                     signerinfo=vars(args) if args.has_signer else None, append_st2=args.append_st2)
